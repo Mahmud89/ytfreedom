@@ -1,6 +1,6 @@
 (function () {
 'use strict';
-var VER = '1.2.0';
+var VER = '1.3.0';
 function $(s, r) { return (r || document).querySelector(s); }
 function el(t, c, h) { var e = document.createElement(t); if (c) e.className = c; if (h != null) e.innerHTML = h; return e; }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
@@ -43,34 +43,62 @@ var Hist = {
   clear: function () { this.list = []; this.save(); }
 };
 
+/* ---------- Google sign-in (OAuth device flow) ---------- */
+var CFG = window.FTV_CONFIG || {};
+var Auth = {
+  d: Store.get('auth', null), run: 0,
+  on: function () { return !!(this.d && this.d.refresh); },
+  save: function () { Store.set('auth', this.d); },
+  out: function () { this.d = null; Store.set('auth', null); cache = {}; },
+  post: function (url, o) {
+    var body = Object.keys(o).map(function (k) { return k + '=' + encodeURIComponent(o[k]); }).join('&');
+    return fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body }).then(function (r) {
+      return r.json().then(function (j) { if (!r.ok || j.error) throw { err: j.error || 'http', desc: j.error_description }; return j; });
+    }, function () { throw { err: 'net' }; });
+  },
+  ensure: function () {
+    var A = this;
+    if (!A.on()) return Promise.reject({ code: 'nosignin' });
+    if (A.d.access && Date.now() < A.d.exp - 60000) return Promise.resolve(A.d.access);
+    return A.post('https://oauth2.googleapis.com/token', { client_id: CFG.clientId, client_secret: CFG.clientSecret, refresh_token: A.d.refresh, grant_type: 'refresh_token' }).then(function (j) {
+      A.d.access = j.access_token; A.d.exp = Date.now() + j.expires_in * 1000; A.save(); return A.d.access;
+    }).catch(function (e) { if (e && e.err === 'invalid_grant') A.out(); throw e && e.err === 'net' ? { code: 'net' } : { code: 'nosignin' }; });
+  }
+};
+
 /* ---------- YouTube API service ---------- */
 var cache = {};
-function api(path, params) {
+function api(path, params, auth) {
   if (!S.apiKey) return Promise.reject({ code: 'nokey' });
   if (!navigator.onLine) return Promise.reject({ code: 'offline' });
   var p = Object.assign({}, params, { key: S.apiKey });
   var q = Object.keys(p).filter(function (k) { return p[k] !== '' && p[k] != null; }).map(function (k) { return k + '=' + encodeURIComponent(p[k]); }).join('&');
   var url = 'https://www.googleapis.com/youtube/v3/' + path + '?' + q;
   var c = cache[url]; if (c && Date.now() - c.t < 300000) return Promise.resolve(c.d);
-  var ctl = new AbortController(), tm = setTimeout(function () { ctl.abort(); }, 15000);
-  return fetch(url, { signal: ctl.signal }).then(function (r) {
-    clearTimeout(tm);
-    return r.json().then(function (j) {
-      if (!r.ok) { var er = j.error && j.error.errors && j.error.errors[0]; throw { code: 'api', status: r.status, reason: er ? er.reason : '' }; }
-      cache[url] = { t: Date.now(), d: j }; return j;
+  return (auth ? Auth.ensure() : Promise.resolve(null)).then(function (tk) {
+    var ctl = new AbortController(), tm = setTimeout(function () { ctl.abort(); }, 15000), opt = { signal: ctl.signal };
+    if (tk) opt.headers = { Authorization: 'Bearer ' + tk };
+    return fetch(url, opt).then(function (r) {
+      clearTimeout(tm);
+      return r.json().then(function (j) {
+        if (!r.ok) { var er = j.error && j.error.errors && j.error.errors[0]; throw { code: 'api', status: r.status, reason: er ? er.reason : '' }; }
+        cache[url] = { t: Date.now(), d: j }; return j;
+      });
+    }).catch(function (e) {
+      clearTimeout(tm);
+      if (e && e.code) throw e;
+      throw { code: e && e.name === 'AbortError' ? 'timeout' : 'net' };
     });
-  }).catch(function (e) {
-    clearTimeout(tm);
-    if (e && e.code) throw e;
-    throw { code: e && e.name === 'AbortError' ? 'timeout' : 'net' };
   });
 }
 function errMsg(e) {
   var c = e && e.code;
   if (c === 'nokey') return 'Add your YouTube Data API key in Settings (or in config.js) to load videos.';
   if (c === 'offline' || c === 'net') return 'No internet connection. Check your network and try again.';
+  if (c === 'nosignin') return 'Your sign-in expired. Sign in again from Settings.';
   if (c === 'timeout') return 'The request timed out. Please try again.';
   if (c === 'api') {
+    if (e.status === 401) return 'Your sign-in expired. Sign in again from Settings.';
     if (/quota|limit/i.test(e.reason)) return 'The YouTube API daily quota has been reached. Try again tomorrow.';
     if (/key/i.test(e.reason) || e.status === 400) return 'The API key is invalid or the request was rejected. Check your key in Settings.';
     if (e.status === 403) return 'Access denied by YouTube. Check the API key restrictions (YouTube Data API v3 must be allowed).';
@@ -133,6 +161,34 @@ function searchSrc(q, cat) {
       });
   };
 }
+function subsSrc() {
+  var chans = null, i = 0;
+  return function () {
+    var p = chans ? Promise.resolve(chans) : api('subscriptions', { part: 'snippet', mine: 'true', maxResults: 50, order: 'relevance' }, true).then(function (j) {
+      chans = (j.items || []).map(function (x) { return x.snippet.resourceId.channelId; }); return chans;
+    });
+    return p.then(function (cs) {
+      var batch = cs.slice(i, i + 10); i += 10;
+      return Promise.all(batch.map(function (c) { return api('playlistItems', { part: 'contentDetails', playlistId: 'UU' + c.slice(2), maxResults: 5 }).catch(function () { return { items: [] }; }); })).then(function (rs) {
+        var ids = []; rs.forEach(function (r) { (r.items || []).forEach(function (it) { ids.push(it.contentDetails.videoId); }); });
+        return details(ids.slice(0, 50)).then(function (d) {
+          d.sort(function (a, b) { return a.snippet.publishedAt < b.snippet.publishedAt ? 1 : -1; });
+          return { items: filt(d), next: i < cs.length ? 'x' : undefined };
+        });
+      });
+    });
+  };
+}
+function likedSrc(tok) {
+  return api('videos', { part: PARTS, myRating: 'like', maxResults: 50, pageToken: tok }, true).then(function (j) { return { items: filt(j.items || []), next: j.nextPageToken }; });
+}
+function plSrc(id) {
+  return function (tok) {
+    return api('playlistItems', { part: 'contentDetails', playlistId: id, maxResults: 50, pageToken: tok }, true).then(function (j) {
+      return details((j.items || []).map(function (i) { return i.contentDetails.videoId; })).then(function (d) { return { items: filt(d), next: j.nextPageToken }; });
+    });
+  };
+}
 // Pager keeps fetching pages until enough regular videos survive the filter
 function Pager(src) { this.src = src; this.tok = ''; this.done = false; this.items = []; this.seen = {}; }
 Pager.prototype.more = function () {
@@ -176,8 +232,10 @@ var SC = {}, stack = [], cur = { n: 'home' }, lastQ = '';
 var NAV = [['home', 'Home'], ['search', 'Search'], ['cats', 'Categories'], ['fav', 'Favorites'], ['hist', 'History'], ['set', 'Settings']];
 function buildNav() {
   var n = $('#nav'); n.innerHTML = '';
-  NAV.forEach(function (x) {
-    var b = el('div', 'nb f' + (cur.n === x[0] || (x[0] === 'cats' && cur.n === 'cat') ? ' on' : ''), x[1]); b.tabIndex = 0;
+  var items = NAV.slice(); if (Auth.on()) items.splice(5, 0, ['lib', 'Library']);
+  var grp = { lib: 'lib', subs: 'lib', liked: 'lib', pls: 'lib', plist: 'lib', cat: 'cats' }, on = grp[cur.n] || cur.n;
+  items.forEach(function (x) {
+    var b = el('div', 'nb f' + (on === x[0] ? ' on' : ''), x[1]); b.tabIndex = 0;
     b.onclick = function () { root(x[0]); }; n.appendChild(b);
   });
 }
@@ -261,8 +319,10 @@ SC.home = function (h) {
   var b = el('div', 'banner', '<h1>Welcome to YouTube Freedom TV</h1><p>Regular YouTube videos only \u2014 no Shorts, no sign-in.</p>');
   b.appendChild(btn('Explore Videos', function () { root('cats'); }));
   b.appendChild(btn('Search', function () { root('search'); }));
+  if (CFG.clientId && !Auth.on()) b.appendChild(btn('Sign in', function () { go('signin'); }));
   h.appendChild(b);
   if (!S.apiKey) { h.appendChild(errBox({ code: 'nokey' })); return; }
+  if (Auth.on()) addRow(h, 'From your subscriptions', new Pager(subsSrc()), true);
   addRow(h, 'Popular videos', new Pager(function (t) { return popular(t); }));
   var last = Hist.list[0];
   addRow(h, 'Recommended for you', new Pager(last ? searchSrc(last.channel + ' ' + last.title.split(/\s+/).slice(0, 4).join(' ')) : function (t) { return popular(t, '27'); }), true);
@@ -289,6 +349,49 @@ SC.hist = function (h) {
   if (Hist.list.length) h.appendChild(btn('Clear all history', function () { Hist.clear(); render(); toast('History cleared'); }));
   listMode(h, Hist.list, 'hist', 'No watch history yet.');
 };
+SC.signin = function (h) {
+  if (!CFG.clientId || !CFG.clientSecret) { h.appendChild(el('div', 'msg', '<p>Sign-in is not set up yet. Add clientId and clientSecret to config.js (see README).</p>')); return; }
+  var me = ++Auth.run, box = el('div', 'msg', '<p>Requesting a sign-in code\u2026</p>'); h.appendChild(box);
+  function fail(e) {
+    var t = e && e.err === 'net' ? 'Could not reach Google sign-in. Check the connection and try again.' : 'Sign-in failed' + (e && e.desc ? ': ' + e.desc : '.');
+    box.innerHTML = '<p>' + esc(t) + '</p>'; box.appendChild(btn('Try again', function () { render(); })); afterLoad();
+  }
+  Auth.post('https://oauth2.googleapis.com/device/code', { client_id: CFG.clientId, scope: 'https://www.googleapis.com/auth/youtube.readonly' }).then(function (j) {
+    box.innerHTML = '<p>On your phone or computer, open <b>' + esc(j.verification_url || j.verification_uri) + '</b> and enter this code:</p><div class="code">' + esc(j.user_code) + '</div><p>Waiting for you to approve\u2026</p>';
+    var iv = (j.interval || 5) * 1000, end = Date.now() + j.expires_in * 1000;
+    function poll() {
+      if (me !== Auth.run || cur.n !== 'signin') return;
+      if (Date.now() > end) { fail({ desc: 'the code expired' }); return; }
+      Auth.post('https://oauth2.googleapis.com/token', { client_id: CFG.clientId, client_secret: CFG.clientSecret, device_code: j.device_code, grant_type: 'urn:ietf:params:oauth:grant-type:device_code' }).then(function (t) {
+        Auth.d = { access: t.access_token, refresh: t.refresh_token, exp: Date.now() + t.expires_in * 1000 }; Auth.save(); cache = {};
+        api('channels', { part: 'snippet', mine: 'true' }, true).then(function (r) { var c = r.items && r.items[0]; if (c) { Auth.d.name = c.snippet.title; Auth.save(); } }).catch(function () {}).then(function () { toast('Signed in'); root('home'); });
+      }).catch(function (e) {
+        if (e && e.err === 'authorization_pending') setTimeout(poll, iv);
+        else if (e && e.err === 'slow_down') { iv += 5000; setTimeout(poll, iv); }
+        else fail(e);
+      });
+    }
+    setTimeout(poll, iv);
+  }).catch(fail);
+};
+SC.lib = function (h) {
+  [['Subscriptions', 'subs'], ['Liked videos', 'liked'], ['My playlists', 'pls']].forEach(function (x) {
+    var t = el('div', 'tile f', x[0]); t.tabIndex = 0; t.onclick = function () { go(x[1]); }; h.appendChild(t);
+  });
+};
+SC.subs = function (h) { h.appendChild(el('h2', 'sec', 'Subscriptions')); gridScreen(h, new Pager(subsSrc())); };
+SC.liked = function (h) { h.appendChild(el('h2', 'sec', 'Liked videos')); gridScreen(h, new Pager(likedSrc)); };
+SC.pls = function (h) {
+  h.appendChild(el('h2', 'sec', 'My playlists'));
+  var box = el('div'); h.appendChild(box); box.appendChild(el('div', 'spin', 'Loading\u2026'));
+  api('playlists', { part: 'snippet', mine: 'true', maxResults: 50 }, true).then(function (j) {
+    box.innerHTML = ''; var l = j.items || [];
+    if (!l.length) { box.appendChild(el('div', 'spin', 'No playlists found.')); return; }
+    l.forEach(function (p) { var t = el('div', 'tile f', esc(p.snippet.title)); t.tabIndex = 0; t.onclick = function () { go('plist', { id: p.id, title: p.snippet.title }); }; box.appendChild(t); });
+    afterLoad();
+  }).catch(function (e) { box.innerHTML = ''; box.appendChild(errBox(e, function () { render(); })); afterLoad(); });
+};
+SC.plist = function (h, p) { var t = el('h2', 'sec'); t.textContent = p.title; h.appendChild(t); gridScreen(h, new Pager(plSrc(p.id))); };
 var REG = { BD: 'Bangladesh', US: 'United States', GB: 'United Kingdom', IN: 'India', PK: 'Pakistan', AU: 'Australia', CA: 'Canada', DE: 'Germany', FR: 'France', JP: 'Japan', SA: 'Saudi Arabia', AE: 'UAE', MY: 'Malaysia', SG: 'Singapore', TR: 'Turkey', ID: 'Indonesia' };
 var QL = { auto: 'Auto', medium: '360p', large: '480p', hd720: '720p', hd1080: '1080p', highres: 'Highest (4K)' };
 SC.set = function (h) {
@@ -300,14 +403,21 @@ SC.set = function (h) {
     r._adj = function (d) { adj(d); u(); status(); }; r.onclick = function () { r._adj(1); };
     w.appendChild(r); return r;
   }
-  function bool(l, k) { row(l, function () { return S[k] ? 'On' : 'Off'; }, function () { S[k] = !S[k]; save(); if (k === 'dark') theme(); }); }
-  function cyc(l, k, o, f) { row(l, function () { return f(S[k]); }, function (d) { S[k] = o[(o.indexOf(S[k]) + d + o.length) % o.length]; save(); }); }
+  function arr(r) { r._arr = 1; return r; }
+  function bool(l, k) { arr(row(l, function () { return S[k] ? 'On' : 'Off'; }, function () { S[k] = !S[k]; save(); if (k === 'dark') theme(); })); }
+  function cyc(l, k, o, f) { arr(row(l, function () { return f(S[k]); }, function (d) { S[k] = o[(o.indexOf(S[k]) + d + o.length) % o.length]; save(); })); }
   function danger(l, fn, msg) {
     var r; r = row(l, function () { return r && r._c ? 'Press OK again to confirm' : ''; }, function () {
       if (r._c) { clearTimeout(r._t); r._c = 0; fn(); toast(msg); }
       else { r._c = 1; r._t = setTimeout(function () { r._c = 0; r.querySelector('.sv').textContent = ''; }, 4000); }
     });
   }
+  function who() { return 'Signed in' + (Auth.d && Auth.d.name ? ' as ' + Auth.d.name : ''); }
+  var ar; ar = row('YouTube Account', function () { return Auth.on() ? (ar && ar._c ? 'Press OK again to sign out' : who()) : 'Sign in'; }, function () {
+    if (!Auth.on()) { go('signin'); return; }
+    if (ar._c) { clearTimeout(ar._t); ar._c = 0; Auth.out(); toast('Signed out'); render(); }
+    else { ar._c = 1; ar._t = setTimeout(function () { ar._c = 0; ar.querySelector('.sv').textContent = who(); }, 4000); }
+  });
   bool('Shorts Filter', 'filter');
   cyc('Maximum Short Duration', 'maxShort', [30, 60, 90, 120, 180, 240, 300, 420, 600], function (d) { return d + ' sec (' + fmt(d) + ')'; });
   bool('Dark Mode', 'dark'); bool('Auto Play', 'autoplay'); bool('Autoplay Next', 'autoNext');
@@ -439,7 +549,7 @@ document.addEventListener('keydown', function (e) {
   if (d) {
     if (inp && ((d === 'left' && a.selectionStart > 0) || (d === 'right' && a.selectionEnd < a.value.length))) return;
     e.preventDefault();
-    if (a && a._adj && (d === 'left' || d === 'right')) { a._adj(d === 'left' ? -1 : 1); return; }
+    if (a && a._adj && a._arr && (d === 'left' || d === 'right')) { a._adj(d === 'left' ? -1 : 1); return; }
     move(d); return;
   }
   if (k === 13) { if (a && a.classList && a.classList.contains('f') && !inp) { e.preventDefault(); a.click(); } return; }
