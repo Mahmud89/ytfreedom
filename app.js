@@ -466,8 +466,8 @@ var Player = {
     $('#pmsg').textContent = '';
     if (!P.yt) {
       P.yt = new window.YT.Player('yt', {
-        width: '100%', height: '100%', videoId: v.id, host: 'https://www.youtube-nocookie.com',
-        playerVars: { autoplay: S.autoplay ? 1 : 0, controls: 0, rel: 0, modestbranding: 1, playsinline: 1, iv_load_policy: 3, disablekb: 1, fs: 0, start: st, widget_referrer: 'https://www.youtube.com/' },
+        width: '100%', height: '100%', videoId: v.id,
+        playerVars: { autoplay: S.autoplay ? 1 : 0, controls: 0, rel: 0, modestbranding: 1, playsinline: 1, iv_load_policy: 3, disablekb: 1, fs: 0, start: st },
         events: { onReady: function () { P.ready = true; }, onStateChange: function (e) { P.sc(e.data); }, onError: function (e) { P.er(e.data); } }
       });
     } else if (P.ready) {
@@ -484,7 +484,7 @@ var Player = {
   },
   er: function (c) {
     var m = { 2: 'This video link is invalid.', 5: 'The player hit an error. Please try again.', 100: 'This video is unavailable or private.', 101: 'The owner does not allow this video to be played outside YouTube.', 150: 'The owner does not allow this video to be played outside YouTube.', 153: 'Playback was blocked (embedded player configuration error).' };
-    this.msg((m[c] || 'This video cannot be played.') + ' (error ' + c + ')'); this.show();
+    this.msg((m[c] || 'This video cannot be played.') + ' (error ' + c + ', Chromium ' + ((/Chrom(?:e|ium)\/(\d+)/.exec(navigator.userAgent) || [])[1] || '?') + ')'); this.show();
     var P = this; if (S.autoNext && P.ctx.length > 1) { clearTimeout(P.skip); P.skip = setTimeout(function () { if (!$('#player').hidden) P.next(); }, 3500); }
   },
   msg: function (t) { $('#pmsg').textContent = t; this.show(); },
