@@ -1,28 +1,101 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=1920">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="YouTube Freedom TV — a full YouTube TV app-like, Shorts-free living-room experience for LG webOS and browsers.">
 <meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="theme-color" content="#0f0f0f">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 48'%3E%3Crect width='64' height='48' rx='12' fill='%23ff0000'/%3E%3Cpath d='M26 14l18 10-18 10z' fill='%23fff'/%3E%3C/svg%3E">
 <title>YouTube Freedom TV</title>
-<link rel="stylesheet" href="style.css">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700;900&display=swap">
+<link rel="stylesheet" href="style.css?v=2.0.0">
 </head>
 <body>
-<div id="app">
-  <header id="top"><div class="logo"><span class="mark"></span>YouTube Freedom TV</div><nav id="nav"></nav></header>
-  <main id="main"></main>
-  <footer id="status"></footer>
+<div id="stage">
+  <div id="app">
+    <div id="ambient"></div>
+    <div id="sidebar-backdrop"></div>
+    <aside id="sidebar" aria-label="Main navigation">
+      <div class="sb-brand">
+        <span class="mark" aria-hidden="true"></span>
+        <span class="sb-brand-tx">Freedom TV</span>
+      </div>
+      <nav id="nav"></nav>
+      <div id="sb-foot"></div>
+    </aside>
+    <div id="hud">
+      <div id="hud-filter" class="hud-pill"></div>
+      <div id="hud-net" class="hud-dot" title="Online"></div>
+      <div id="hud-clock"></div>
+    </div>
+    <main id="main"></main>
+    <footer id="status"></footer>
+  </div>
 </div>
+
 <div id="player" hidden>
   <div id="yt"></div>
   <div id="pmsg"></div>
+  <div id="posd"></div>
   <div id="ctl" class="off">
-    <div class="ptop"><div id="pt"></div><div id="pc"></div></div>
-    <div class="pbot"><div id="bar"><i id="fill"></i></div><div id="tm"></div><div id="pb"></div></div>
+    <div class="ptop">
+      <div class="ptop-left">
+        <div id="pt"></div>
+        <div id="pc"></div>
+      </div>
+      <div class="ptop-right">
+        <div id="pbadge" class="pbadge"></div>
+        <div id="pclock"></div>
+      </div>
+    </div>
+    <div class="pbot">
+      <div id="bar-wrap">
+        <div id="bar-tip">0:00</div>
+        <div id="bar">
+          <i id="buf"></i>
+          <i id="fill"></i>
+          <b id="knob"></b>
+        </div>
+      </div>
+      <div class="ptime-row">
+        <div id="tm">0:00 / 0:00</div>
+        <div id="pstate"></div>
+      </div>
+      <div class="pctrl-row">
+        <div id="pb"></div>
+        <div id="pr"></div>
+      </div>
+      <div id="drawer" class="off">
+        <div class="dr-head">
+          <span class="dr-title">Up Next</span>
+          <span class="dr-hint">Press Up to return to controls &middot; OK to play</span>
+        </div>
+        <div id="dr-row" class="dr-row"></div>
+      </div>
+    </div>
+  </div>
+  <div id="upnext" hidden>
+    <div class="un-label">Up next in <b id="un-sec">5</b>s</div>
+    <div class="un-body">
+      <img id="un-th" src="" alt="">
+      <div class="un-meta">
+        <div id="un-ti"></div>
+        <div id="un-ch"></div>
+      </div>
+    </div>
+    <div class="un-actions" id="un-acts"></div>
   </div>
 </div>
+
+<div id="modal" hidden>
+  <div id="modal-box"></div>
+</div>
+
 <div id="toast"></div>
 <script src="config.js"></script>
-<script src="app.js"></script>
+<script src="app.js?v=2.0.0"></script>
 </body>
 </html>
