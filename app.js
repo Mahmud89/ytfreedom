@@ -1,7 +1,7 @@
 (function () {
 'use strict';
 
-var VER = '2.1.0';
+var VER = '2.1.1';
 function $(s, r) { return (r || document).querySelector(s); }
 function $all(s, r) { return [].slice.call((r || document).querySelectorAll(s)); }
 function el(t, c, h) { var e = document.createElement(t); if (c) e.className = c; if (h != null) e.innerHTML = h; return e; }
@@ -125,8 +125,9 @@ var Store = {
 var S = Object.assign({
   filter: true, maxShort: 180, dark: true, autoplay: true, autoNext: true,
   region: 'BD', quality: 'auto', apiKey: '', showClock: true, ambient: true, speed: 1,
-  playerEngine: 'youtube', invidiousInstance: 'auto'
+  playerEngine: 'youtube', invidiousInstance: ''
 }, Store.get('settings', {}));
+if (S.invidiousInstance === 'auto') S.invidiousInstance = '';
 if (!S.apiKey && window.FTV_CONFIG) S.apiKey = window.FTV_CONFIG.apiKey || '';
 function save() { Store.set('settings', S); }
 function theme() {
@@ -1140,16 +1141,10 @@ SC.signin = function (h) {
 var REG = { BD: 'Bangladesh', US: 'United States', GB: 'United Kingdom', IN: 'India', PK: 'Pakistan', AU: 'Australia', CA: 'Canada', DE: 'Germany', FR: 'France', JP: 'Japan', SA: 'Saudi Arabia', AE: 'UAE', MY: 'Malaysia', SG: 'Singapore', TR: 'Turkey', ID: 'Indonesia' };
 var QL = { auto: 'Auto', medium: '360p', large: '480p', hd720: '720p', hd1080: '1080p', highres: 'Highest (4K)' };
 var SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
-var ENGINES = { youtube: 'YouTube Embed', nocookie: 'YouTube No-Cookie', invidious: 'Invidious (Alt Player)' };
-var INV_INSTANCES = [
-  'https://inv.nadeko.net',
-  'https://invidious.nerdvpn.de',
-  'https://yt.chocolatemoo53.com',
-  'https://invidious.tiekoetter.com'
-];
+var ENGINES = { youtube: 'YouTube Embed', nocookie: 'YouTube No-Cookie', invidious: 'Custom Invidious' };
 function invLabel(v) {
-  if (v === 'auto') return 'Auto (with fallback)';
-  return String(v || '').replace(/^https?:\/\//, '');
+  if (!v || v === 'auto') return 'Not set';
+  return String(v).replace(/^https?:\/\//, '').replace(/\/+$/, '');
 }
 
 SC.set = function (h) {
@@ -1207,8 +1202,21 @@ SC.set = function (h) {
 
     if (setTab === 'play') {
       title('Playback');
-      cycRow('Player Engine', 'Switch to Invidious if YouTube stops after ~60s on older TV browsers (Chromium 79)', 'playerEngine', Object.keys(ENGINES), function (e) { return ENGINES[e] || e; });
-      cycRow('Invidious Server', 'Used when Player Engine is Invidious (Auto cycles through built-in public servers)', 'invidiousInstance', ['auto'].concat(INV_INSTANCES), invLabel);
+      cycRow('Player Engine', 'Choose YouTube Embed, YouTube No-Cookie, or your own Invidious server', 'playerEngine', Object.keys(ENGINES), function (e) { return ENGINES[e] || e; });
+      var ir = el('div', 'set'), ii = el('input', 'f');
+      ir.appendChild(el('div', '', '<div>Custom Invidious Server URL</div><div class="set-desc">Optional self-hosted server URL (e.g. https://invidious.local)</div>'));
+      ii.type = 'text'; ii.tabIndex = 0; ii.value = (S.invidiousInstance && S.invidiousInstance !== 'auto') ? S.invidiousInstance : '';
+      ii.placeholder = 'https://your-invidious-server';
+      ii.onchange = function () {
+        var val = ii.value.trim().replace(/\/+$/, '');
+        if (val && !/^https?:\/\//i.test(val)) val = 'https://' + val;
+        S.invidiousInstance = val;
+        ii.value = val;
+        save();
+        status();
+        toast(val ? 'Custom server saved' : 'Custom server cleared');
+      };
+      ir.appendChild(ii); body.appendChild(ir);
       boolRow('Auto Play', 'Start playing immediately when opening a video', 'autoplay');
       boolRow('Autoplay Next', 'Show countdown and play the next video when one ends', 'autoNext');
       cycRow('Video Quality', 'Preferred starting quality for the embedded player', 'quality', Object.keys(QL), function (q) { return QL[q] || q; });
@@ -1277,7 +1285,7 @@ var Player = {
   v: null, ctx: [], yt: null, ready: false, playing: false, n: 0,
   muted: false, ccOn: false, drawerOpen: false, countdown: 0,
   retries: 0, lastTime: 0, lastRecoverAt: -1, useNoCookie: false,
-  invIdx: 0, invActive: false,
+  invActive: false,
   retryTimer: null, isChromium79: /Chrom(?:e|ium)\/(?:[1-7]\d)\b/.test(navigator.userAgent),
 
   open: function (v, ctx) {
@@ -1295,8 +1303,7 @@ var Player = {
     P.lastTime = 0;
     P.lastRecoverAt = -1;
     P.useNoCookie = (S.playerEngine === 'nocookie');
-    P.invIdx = 0;
-    P.invActive = (S.playerEngine === 'invidious');
+    P.invActive = (S.playerEngine === 'invidious' && !!P.getInvHost());
     P.toggleDrawer(false);
     $('#player').hidden = false;
     P.syncHeader();
@@ -1320,13 +1327,28 @@ var Player = {
   },
 
   getInvHost: function () {
-    if (S.invidiousInstance && S.invidiousInstance !== 'auto') return S.invidiousInstance;
-    return INV_INSTANCES[this.invIdx % INV_INSTANCES.length];
+    var h = (S.invidiousInstance || '').trim().replace(/\/+$/, '');
+    return (h && h !== 'auto') ? h : '';
+  },
+
+  openExternal: function () {
+    var P = this;
+    if (!P.v) return;
+    var t = Math.floor(P.lastTime || 0);
+    try {
+      if (P.ready && P.yt && P.yt.getCurrentTime) {
+        var live = Math.floor(P.yt.getCurrentTime() || 0);
+        if (live > t) t = live;
+      }
+    } catch (e) {}
+    var url = 'https://www.youtube.com/watch?v=' + encodeURIComponent(P.v.id) + (t > 5 ? '&t=' + t + 's' : '');
+    window.open(url, '_blank', 'noopener');
+    P.osd('Opening on YouTube');
   },
 
   cycleEngine: function () {
     var P = this;
-    var order = Object.keys(ENGINES);
+    var order = P.getInvHost() ? ['youtube', 'nocookie', 'invidious'] : ['youtube', 'nocookie'];
     var curIdx = order.indexOf(S.playerEngine || 'youtube');
     S.playerEngine = order[(curIdx + 1) % order.length];
     save();
@@ -1337,39 +1359,25 @@ var Player = {
     P.cancelRetry();
     clearTimeout(P.skip);
     P.retries = 0;
-    P.invIdx = 0;
     P.useNoCookie = (S.playerEngine === 'nocookie');
-    P.invActive = (S.playerEngine === 'invidious');
+    P.invActive = (S.playerEngine === 'invidious' && !!P.getInvHost());
     P.destroyYT();
     P.osd('Player: ' + (ENGINES[S.playerEngine] || S.playerEngine));
     P.syncBtns();
     P.launch(resumeAt, true);
   },
 
-  nextInvServer: function () {
-    var P = this;
-    if (S.playerEngine !== 'invidious') {
-      P.cycleEngine();
-      return;
-    }
-    if (S.invidiousInstance && S.invidiousInstance !== 'auto') {
-      var idx = INV_INSTANCES.indexOf(S.invidiousInstance);
-      S.invidiousInstance = INV_INSTANCES[(idx + 1) % INV_INSTANCES.length];
-      save();
-    } else {
-      P.invIdx = (P.invIdx + 1) % INV_INSTANCES.length;
-    }
-    var host = P.getInvHost();
-    P.osd('Server: ' + invLabel(host));
-    P.startInvidious(Math.floor(P.lastTime || 0), true);
-  },
-
   launch: function (overrideStart, forceAutoplay) {
     var P = this;
-    if (S.playerEngine === 'invidious') {
+    if (S.playerEngine === 'invidious' && P.getInvHost()) {
       P.invActive = true;
       P.startInvidious(overrideStart, forceAutoplay);
     } else {
+      if (S.playerEngine === 'invidious' && !P.getInvHost()) {
+        S.playerEngine = 'youtube';
+        save();
+        P.osd('No custom server set \u2014 using YouTube');
+      }
       P.invActive = false;
       P.useNoCookie = (S.playerEngine === 'nocookie');
       P.ensure(function () { P.start(overrideStart, forceAutoplay); });
@@ -1385,7 +1393,7 @@ var Player = {
     if (rt) parts.push(rt);
     $('#pc').textContent = parts.filter(Boolean).join(' \u00b7 ');
     var badge = P.engineShort();
-    if (S.playerEngine === 'invidious') {
+    if (P.invActive && P.getInvHost()) {
       badge += ' \u00b7 ' + invLabel(P.getInvHost());
     } else {
       badge += ' \u00b7 ' + (S.speed !== 1 ? S.speed + 'x \u00b7 ' : '') + (QL[S.quality] || 'Auto');
@@ -1414,8 +1422,8 @@ var Player = {
     mk(pr, 'mu', IC.vol, 'icon-only', function () { P.toggleMute(); }, 'Mute / Unmute');
     mk(pr, 'cc', IC.cc, 'icon-only', function () { P.toggleCC(); }, 'Captions');
     mk(pr, 'sp', IC.speed + '<span>' + S.speed + 'x</span>', 'icon-with-tx', function () { P.cycleSpeed(); }, 'Playback Speed');
-    mk(pr, 'eng', '<span>' + P.engineShort() + '</span>', 'icon-with-tx', function () { P.cycleEngine(); }, 'Switch Player Engine (YouTube / No-Cookie / Invidious)');
-    mk(pr, 'srv', '<span>Server</span>', 'icon-with-tx', function () { P.nextInvServer(); }, 'Next Invidious Server');
+    mk(pr, 'eng', '<span>' + P.engineShort() + '</span>', 'icon-with-tx', function () { P.cycleEngine(); }, 'Switch Player Engine');
+    mk(pr, 'yt', '<span>Open YT</span>', 'icon-with-tx', function () { P.openExternal(); }, 'Open on YouTube');
     mk(pr, 'fav', IC.plus + '<span>Save</span>', 'icon-with-tx', function () {
       var saved = Fav.toggle(P.v);
       P.osd(saved ? 'Saved to Favorites' : 'Removed');
@@ -1450,7 +1458,6 @@ var Player = {
 
   syncBtns: function () {
     var P = this;
-    var isInv = (S.playerEngine === 'invidious');
     var pp = $('#b-pp');
     if (pp) pp.innerHTML = (P.playing ? IC.pause : IC.play) + '<span>' + (P.playing ? 'Pause' : 'Play') + '</span>';
     var mu = $('#b-mu');
@@ -1462,10 +1469,8 @@ var Player = {
     var eng = $('#b-eng');
     if (eng) {
       eng.innerHTML = '<span>' + P.engineShort() + '</span>';
-      eng.className = 'pbtn f icon-with-tx' + (isInv ? ' active' : '');
+      eng.className = 'pbtn f icon-with-tx' + (P.invActive ? ' active' : '');
     }
-    var srv = $('#b-srv');
-    if (srv) srv.style.display = isInv ? '' : 'none';
     var fav = $('#b-fav');
     if (fav) {
       var sv = Fav.has(P.v.id);
@@ -1598,14 +1603,8 @@ var Player = {
     ifr.style.height = '100%';
     ifr.style.border = '0';
     ifr.onerror = function () {
-      if ($('#player').hidden || S.playerEngine !== 'invidious') return;
-      if (P.invIdx < INV_INSTANCES.length - 1) {
-        P.invIdx++;
-        P.msg('Server unreachable. Trying ' + invLabel(P.getInvHost()) + '\u2026');
-        setTimeout(function () { if (!$('#player').hidden) P.startInvidious(st, true); }, 900);
-      } else {
-        P.msg('All built-in Invidious servers failed. Press Server or switch engine.');
-      }
+      if ($('#player').hidden || !P.invActive) return;
+      P.msg('Could not load custom Invidious server (' + invLabel(host) + '). Check Settings or switch to YT / Open YT.');
     };
     var y = $('#yt');
     if (y) y.appendChild(ifr);
@@ -1670,8 +1669,7 @@ var Player = {
     P.lastTime = 0;
     P.lastRecoverAt = -1;
     P.useNoCookie = (S.playerEngine === 'nocookie');
-    P.invIdx = 0;
-    P.invActive = (S.playerEngine === 'invidious');
+    P.invActive = (S.playerEngine === 'invidious' && !!P.getInvHost());
     P.v = v;
     P.syncHeader();
     $('#pmsg').textContent = '';
@@ -1728,7 +1726,7 @@ var Player = {
     var ver = (/Chrom(?:e|ium)\/(\d+)/.exec(navigator.userAgent) || [])[1] || '?';
 
     // Automatically recover from mid-playback drops or transient errors on older Chromium (e.g. webOS Chromium 79)
-    // and switch to youtube-nocookie.com or Invidious as fallback players.
+    // and try youtube-nocookie.com as an alternate host.
     var nonRecoverable = (c === 2 || c === 100 || c === 101 || c === 150);
     var canRetry = !nonRecoverable && P.retries < 2 && (c === 153 || curT > 0 || P.isChromium79 || c === 5);
 
@@ -1750,13 +1748,12 @@ var Player = {
       return;
     }
 
-    // If YouTube embed fails repeatedly on Chromium 79, automatically fall back to Invidious for this session.
-    if (!nonRecoverable && P.isChromium79 && S.playerEngine !== 'invidious') {
-      P.msg('Switching to Invidious alt player at ' + fmt(curT) + '\u2026');
+    // If a custom Invidious server URL is configured, fall back to it automatically.
+    if (!nonRecoverable && P.isChromium79 && P.getInvHost() && !P.invActive) {
+      P.msg('Switching to custom server at ' + fmt(curT) + '\u2026');
       P.retryTimer = setTimeout(function () {
         if ($('#player').hidden) return;
         P.invActive = true;
-        P.invIdx = 0;
         P.startInvidious(curT, true);
       }, 1000);
       return;
@@ -1764,7 +1761,7 @@ var Player = {
 
     var msgText = (m[c] || 'This video cannot be played.') + ' (error ' + c + ', Chromium ' + ver + ')';
     if (P.isChromium79 && (c === 5 || c === 153 || !m[c])) {
-      msgText += ' \u2014 try switching the Player Engine button to INV (Invidious).';
+      msgText += ' \u2014 try Open YT or configure a Custom Invidious Server in Settings.';
     }
     P.msg(msgText);
     var nx = P.peekNext(1);
