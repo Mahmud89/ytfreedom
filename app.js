@@ -1,7 +1,7 @@
 (function () {
 'use strict';
 
-var VER = '2.1.1';
+var VER = '2.2.0';
 function $(s, r) { return (r || document).querySelector(s); }
 function $all(s, r) { return [].slice.call((r || document).querySelectorAll(s)); }
 function el(t, c, h) { var e = document.createElement(t); if (c) e.className = c; if (h != null) e.innerHTML = h; return e; }
@@ -123,7 +123,7 @@ var Store = {
   set: function (k, v) { try { localStorage.setItem('ftv.' + k, JSON.stringify(v)); } catch (e) {} }
 };
 var S = Object.assign({
-  filter: true, maxShort: 180, dark: true, autoplay: true, autoNext: true,
+  filter: true, maxShort: 180, dark: true, autoplay: true, autoNext: true, autoRecover: true,
   region: 'BD', quality: 'auto', apiKey: '', showClock: true, ambient: true, speed: 1,
   playerEngine: 'youtube', invidiousInstance: ''
 }, Store.get('settings', {}));
@@ -1218,7 +1218,8 @@ SC.set = function (h) {
       };
       ir.appendChild(ii); body.appendChild(ir);
       boolRow('Auto Play', 'Start playing immediately when opening a video', 'autoplay');
-      boolRow('Autoplay Next', 'Show countdown and play the next video when one ends', 'autoNext');
+      boolRow('Auto-Recover Playback', 'Automatically resume with a fresh session if a video stops early (e.g. at ~60s)', 'autoRecover');
+      boolRow('Autoplay Next', 'Show countdown and play the next video when one finishes', 'autoNext');
       cycRow('Video Quality', 'Preferred starting quality for the embedded player', 'quality', Object.keys(QL), function (q) { return QL[q] || q; });
       cycRow('Playback Speed', 'Default playback speed', 'speed', SPEEDS, function (x) { return x + 'x'; });
     } else if (setTab === 'filter') {
@@ -1284,9 +1285,66 @@ SC.set = function (h) {
 var Player = {
   v: null, ctx: [], yt: null, ready: false, playing: false, n: 0,
   muted: false, ccOn: false, drawerOpen: false, countdown: 0,
-  retries: 0, lastTime: 0, lastRecoverAt: -1, useNoCookie: false,
+  retries: 0, maxRetries: 4, sameSpotFails: 0,
+  lastTime: 0, lastRecoverAt: -1, lastTickTime: 0, stallCount: 0,
+  hasPlayed: false, userPaused: false, videoLoaded: false,
+  gen: 0, activeHost: '', useNoCookie: false,
   invActive: false,
-  retryTimer: null, isChromium79: /Chrom(?:e|ium)\/(?:[1-7]\d)\b/.test(navigator.userAgent),
+  retryTimer: null, errSkipIv: null, errSkipSec: 0,
+  isChromium79: /Chrom(?:e|ium)\/(?:[1-7]\d)\b/.test(navigator.userAgent),
+
+  resetPlaybackState: function () {
+    var P = this;
+    P.retries = 0;
+    P.sameSpotFails = 0;
+    P.lastTime = 0;
+    P.lastRecoverAt = -1;
+    P.lastTickTime = 0;
+    P.stallCount = 0;
+    P.hasPlayed = false;
+    P.userPaused = false;
+    P.videoLoaded = false;
+  },
+
+  getLiveTime: function () {
+    var P = this;
+    try {
+      if (P.ready && P.yt && P.yt.getCurrentTime) {
+        var t = P.yt.getCurrentTime();
+        if (typeof t === 'number' && !isNaN(t) && t >= 0) return t;
+      }
+    } catch (e) {}
+    return 0;
+  },
+
+  getLiveDuration: function () {
+    var P = this;
+    try {
+      if (P.ready && P.yt && P.yt.getDuration) {
+        var d = P.yt.getDuration();
+        if (typeof d === 'number' && !isNaN(d) && d > 0) return d;
+      }
+    } catch (e) {}
+    return 0;
+  },
+
+  getVideoId: function () {
+    var P = this;
+    try {
+      if (P.ready && P.yt && P.yt.getVideoData) {
+        var vd = P.yt.getVideoData();
+        if (vd && vd.video_id) return vd.video_id;
+      }
+    } catch (e) {}
+    return '';
+  },
+
+  isSameVideo: function () {
+    var P = this;
+    if (!P.v || !P.v.id) return false;
+    var vid = P.getVideoId();
+    return !vid || vid === P.v.id;
+  },
 
   open: function (v, ctx) {
     var P = this;
@@ -1299,9 +1357,9 @@ var Player = {
     P.prev = document.activeElement;
     P.cancelNext();
     P.cancelRetry();
-    P.retries = 0;
-    P.lastTime = 0;
-    P.lastRecoverAt = -1;
+    P.hideErr();
+    clearTimeout(P.skip);
+    P.resetPlaybackState();
     P.useNoCookie = (S.playerEngine === 'nocookie');
     P.invActive = (S.playerEngine === 'invidious' && !!P.getInvHost());
     P.toggleDrawer(false);
@@ -1335,12 +1393,8 @@ var Player = {
     var P = this;
     if (!P.v) return;
     var t = Math.floor(P.lastTime || 0);
-    try {
-      if (P.ready && P.yt && P.yt.getCurrentTime) {
-        var live = Math.floor(P.yt.getCurrentTime() || 0);
-        if (live > t) t = live;
-      }
-    } catch (e) {}
+    var live = Math.floor(P.getLiveTime());
+    if (live > t) t = live;
     var url = 'https://www.youtube.com/watch?v=' + encodeURIComponent(P.v.id) + (t > 5 ? '&t=' + t + 's' : '');
     window.open(url, '_blank', 'noopener');
     P.osd('Opening on YouTube');
@@ -1352,22 +1406,24 @@ var Player = {
     var curIdx = order.indexOf(S.playerEngine || 'youtube');
     S.playerEngine = order[(curIdx + 1) % order.length];
     save();
-    var resumeAt = Math.floor(P.lastTime || 0);
-    if (!resumeAt && P.ready && P.yt && P.yt.getCurrentTime) {
-      try { resumeAt = Math.floor(P.yt.getCurrentTime() || 0); } catch (e) {}
-    }
+    var resumeAt = Math.floor(Math.max(P.lastTime || 0, P.getLiveTime()));
     P.cancelRetry();
+    P.hideErr();
     clearTimeout(P.skip);
     P.retries = 0;
+    P.sameSpotFails = 0;
+    P.lastRecoverAt = -1;
+    P.stallCount = 0;
+    P.userPaused = false;
     P.useNoCookie = (S.playerEngine === 'nocookie');
     P.invActive = (S.playerEngine === 'invidious' && !!P.getInvHost());
     P.destroyYT();
     P.osd('Player: ' + (ENGINES[S.playerEngine] || S.playerEngine));
     P.syncBtns();
-    P.launch(resumeAt, true);
+    P.launch(resumeAt, true, true);
   },
 
-  launch: function (overrideStart, forceAutoplay) {
+  launch: function (overrideStart, forceAutoplay, forceNew) {
     var P = this;
     if (S.playerEngine === 'invidious' && P.getInvHost()) {
       P.invActive = true;
@@ -1379,8 +1435,11 @@ var Player = {
         P.osd('No custom server set \u2014 using YouTube');
       }
       P.invActive = false;
-      P.useNoCookie = (S.playerEngine === 'nocookie');
-      P.ensure(function () { P.start(overrideStart, forceAutoplay); });
+      var myGen = P.gen;
+      P.ensure(function () {
+        if (myGen !== P.gen || $('#player').hidden) return;
+        P.start(overrideStart, forceAutoplay, forceNew);
+      });
     }
   },
 
@@ -1438,18 +1497,19 @@ var Player = {
 
     var wrap = $('#bar-wrap'), tip = $('#bar-tip');
     wrap.onmousemove = function (ev) {
-      if (!P.ready || !P.yt || !P.yt.getDuration) return;
+      if (P.invActive || !P.ready || !P.yt || !P.yt.getDuration) return;
       var r = $('#bar').getBoundingClientRect();
       var pct = clamp((ev.clientX - r.left) / r.width, 0, 1);
       tip.style.left = (pct * 100) + '%';
-      tip.textContent = fmt(pct * (P.yt.getDuration() || P.v.dur || 0));
+      tip.textContent = fmt(pct * (P.getLiveDuration() || P.v.dur || 0));
     };
     wrap.onclick = function (ev) {
-      if (!P.ready || !P.yt || !P.yt.getDuration) return;
+      if (P.invActive || !P.ready || !P.yt || !P.yt.seekTo) return;
       var r = $('#bar').getBoundingClientRect();
       var pct = clamp((ev.clientX - r.left) / r.width, 0, 1);
-      var sec = pct * (P.yt.getDuration() || P.v.dur || 0);
-      P.yt.seekTo(sec, true);
+      var sec = pct * (P.getLiveDuration() || P.v.dur || 0);
+      try { P.yt.seekTo(sec, true); } catch (e) {}
+      P.stallCount = 0;
       P.tick();
       P.show(true);
     };
@@ -1533,10 +1593,27 @@ var Player = {
     P.q = cb;
     if (P.loading) return;
     P.loading = true;
-    window.onYouTubeIframeAPIReady = function () { P.loading = false; if (P.q) P.q(); };
+    window.onYouTubeIframeAPIReady = function () {
+      P.loading = false;
+      var fn = P.q;
+      P.q = null;
+      if (fn) fn();
+    };
     var s = el('script');
     s.src = 'https://www.youtube.com/iframe_api';
-    s.onerror = function () { P.loading = false; P.msg(navigator.onLine ? 'Could not load the YouTube player.' : 'No internet connection.'); };
+    s.onerror = function () {
+      P.loading = false;
+      P.q = null;
+      P.showErr({
+        title: 'Player failed to load',
+        msg: navigator.onLine ? 'Could not load the YouTube player script. Check your network and try again.' : 'No internet connection.',
+        buttons: [
+          { label: 'Retry', cls: 'primary', icon: IC.play, fn: function () { P.hideErr(); P.launch(Math.floor(P.lastTime || 0), true, true); } },
+          { label: 'Open on YouTube', fn: function () { P.openExternal(); } },
+          { label: 'Close', fn: function () { P.close(); } }
+        ]
+      });
+    };
     document.head.appendChild(s);
   },
 
@@ -1545,14 +1622,82 @@ var Player = {
     this.retryTimer = null;
   },
 
+  cancelErrSkip: function () {
+    clearInterval(this.errSkipIv);
+    this.errSkipIv = null;
+    this.errSkipSec = 0;
+    var cd = $('#perr-cd');
+    if (cd) cd.textContent = '';
+  },
+
+  hideErr: function () {
+    this.cancelErrSkip();
+    var box = $('#perr'), acts = $('#perr-acts');
+    if (box) box.hidden = true;
+    if (acts) acts.innerHTML = '';
+  },
+
+  showErr: function (opts) {
+    var P = this, box = $('#perr'), ti = $('#perr-ti'), msg = $('#perr-msg'), cd = $('#perr-cd'), acts = $('#perr-acts');
+    if (!box || !acts) {
+      P.msg((opts && opts.msg) || 'Playback error');
+      return;
+    }
+    P.cancelErrSkip();
+    P.cancelRetry();
+    clearTimeout(P.skip);
+    $('#pmsg').textContent = '';
+    ti.textContent = opts.title || 'Playback interrupted';
+    msg.textContent = opts.msg || '';
+    cd.textContent = '';
+    acts.innerHTML = '';
+    var firstBtn = null;
+    (opts.buttons || []).forEach(function (b) {
+      var e = el('div', 'pbtn f ' + (b.cls || ''), (b.icon || '') + '<span>' + esc(b.label) + '</span>');
+      e.tabIndex = 0;
+      e.onclick = function () { b.fn(); };
+      acts.appendChild(e);
+      if (!firstBtn) firstBtn = e;
+    });
+    if (opts.autoSkipNext) {
+      P.errSkipSec = opts.autoSkipSec || 6;
+      cd.textContent = 'Skipping to next video in ' + P.errSkipSec + 's \u2014 press Cancel or Back to stay.';
+      var cancelBtn = el('div', 'pbtn f', '<span>Cancel Skip</span>');
+      cancelBtn.tabIndex = 0;
+      cancelBtn.onclick = function () {
+        P.cancelErrSkip();
+        cancelBtn.remove();
+        var nextFocus = $('.pbtn.f', acts);
+        if (nextFocus) nextFocus.focus({ preventScroll: true });
+      };
+      acts.appendChild(cancelBtn);
+      P.errSkipIv = setInterval(function () {
+        if ($('#player').hidden || box.hidden) { P.cancelErrSkip(); return; }
+        P.errSkipSec--;
+        if (P.errSkipSec <= 0) {
+          P.cancelErrSkip();
+          P.loadVideo(opts.autoSkipNext);
+        } else {
+          cd.textContent = 'Skipping to next video in ' + P.errSkipSec + 's \u2014 press Cancel or Back to stay.';
+        }
+      }, 1000);
+    }
+    box.hidden = false;
+    P.show(true);
+    if (firstBtn) firstBtn.focus({ preventScroll: true });
+  },
+
   destroyYT: function () {
     var P = this;
+    P.gen++;
     if (P.yt) {
       try { P.yt.destroy(); } catch (e) {}
       P.yt = null;
     }
     P.ready = false;
     P.playing = false;
+    P.activeHost = '';
+    P.videoLoaded = false;
     var y = $('#yt');
     if (y) {
       y.innerHTML = '';
@@ -1584,6 +1729,7 @@ var Player = {
     if (st > 0) q.push('t=' + st);
     var src = host + '/embed/' + encodeURIComponent(v.id) + '?' + q.join('&');
 
+    P.hideErr();
     P.destroyYT();
     P.invActive = true;
     P.ready = false;
@@ -1604,15 +1750,24 @@ var Player = {
     ifr.style.border = '0';
     ifr.onerror = function () {
       if ($('#player').hidden || !P.invActive) return;
-      P.msg('Could not load custom Invidious server (' + invLabel(host) + '). Check Settings or switch to YT / Open YT.');
+      P.showErr({
+        title: 'Custom server unreachable',
+        msg: 'Could not load ' + invLabel(host) + '. Check Settings or switch back to YouTube.',
+        buttons: [
+          { label: 'Switch to YouTube', cls: 'primary', fn: function () { S.playerEngine = 'youtube'; save(); P.useNoCookie = false; P.invActive = false; P.hideErr(); P.launch(st, true, true); } },
+          { label: 'Open on YouTube', fn: function () { P.openExternal(); } },
+          { label: 'Close', fn: function () { P.close(); } }
+        ]
+      });
     };
     var y = $('#yt');
     if (y) y.appendChild(ifr);
     P.syncBtns();
   },
 
-  start: function (overrideStart, forceAutoplay) {
+  start: function (overrideStart, forceAutoplay, forceNew) {
     var P = this, v = P.v, st;
+    if (!v) return;
     if (typeof overrideStart === 'number' && !isNaN(overrideStart)) {
       st = Math.max(0, Math.floor(overrideStart));
     } else {
@@ -1620,42 +1775,95 @@ var Player = {
       st = (pos > 10 && (!v.dur || pos < v.dur - 15)) ? Math.floor(pos) : 0;
     }
     var shouldAuto = forceAutoplay ? 1 : (S.autoplay ? 1 : 0);
+    var wantedHost = P.useNoCookie ? 'nocookie' : 'youtube';
     if (!forceAutoplay) $('#pmsg').textContent = '';
     if (st > 0 && !forceAutoplay) P.osd('Resuming at ' + fmt(st));
+
+    // Recreate iframe if explicitly requested, host changed, or previous player never became ready.
+    if (P.yt && (forceNew || !P.ready || P.activeHost !== wantedHost)) {
+      P.destroyYT();
+    }
+
     if (!P.yt) {
-      var vars = {
-        autoplay: shouldAuto, controls: 0, rel: 0, modestbranding: 1,
-        playsinline: 1, iv_load_policy: 3, disablekb: 1, fs: 0,
-        enablejsapi: 1, start: st
-      };
-      if (/^https?:/.test(location.protocol)) vars.origin = location.origin;
-      var playerOpts = {
-        width: '100%', height: '100%', videoId: v.id,
-        host: P.useNoCookie ? 'https://www.youtube-nocookie.com' : 'https://www.youtube.com',
-        playerVars: vars,
+      var embedOrigin = (wantedHost === 'nocookie') ? 'https://www.youtube-nocookie.com' : 'https://www.youtube.com';
+      var params = [
+        'autoplay=' + shouldAuto,
+        'controls=0',
+        'rel=0',
+        'playsinline=1',
+        'iv_load_policy=3',
+        'disablekb=1',
+        'fs=0',
+        'enablejsapi=1'
+      ];
+      if (st > 0) params.push('start=' + st);
+      if (/^https?:/.test(location.protocol)) {
+        params.push('origin=' + encodeURIComponent(location.origin));
+        params.push('widget_referrer=' + encodeURIComponent(location.href));
+      }
+      var y = $('#yt');
+      if (!y) {
+        y = el('div');
+        y.id = 'yt';
+        var pHost = $('#player');
+        if (pHost) pHost.insertBefore(y, pHost.firstChild);
+      }
+      y.innerHTML = '';
+      // Create iframe upfront so referrerpolicy and allow apply on the very first HTTP request (important on Chromium 79).
+      var ifr = document.createElement('iframe');
+      ifr.id = 'yt-frame';
+      ifr.src = embedOrigin + '/embed/' + encodeURIComponent(v.id) + '?' + params.join('&');
+      ifr.setAttribute('frameborder', '0');
+      ifr.setAttribute('allowfullscreen', '');
+      ifr.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture; fullscreen; accelerometer; gyroscope; clipboard-write');
+      ifr.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+      ifr.style.width = '100%';
+      ifr.style.height = '100%';
+      ifr.style.border = '0';
+      y.appendChild(ifr);
+
+      var myGen = ++P.gen;
+      P.activeHost = wantedHost;
+      P.ready = false;
+      P.videoLoaded = false;
+
+      P.yt = new window.YT.Player(ifr, {
         events: {
           onReady: function () {
+            if (myGen !== P.gen || $('#player').hidden) return;
             P.ready = true;
-            try {
-              var ifr = P.yt && P.yt.getIframe && P.yt.getIframe();
-              if (ifr) {
-                ifr.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
-                ifr.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture; fullscreen');
-              }
-            } catch (e) {}
+            try { if (P.muted) P.yt.mute(); } catch (e) {}
             if ((S.speed || 1) !== 1) { try { P.yt.setPlaybackRate(S.speed); } catch (e) {} }
-            if (forceAutoplay) { try { P.yt.playVideo(); } catch (e) {} }
+            if (P.ccOn) { try { P.yt.loadModule('captions'); } catch (e) {} }
+            if ((forceAutoplay || S.autoplay) && !P.userPaused) {
+              try { P.yt.playVideo(); } catch (e) {}
+            }
             P.syncBtns();
           },
-          onStateChange: function (e) { P.sc(e.data); },
-          onError: function (e) { P.er(e.data); }
+          onStateChange: function (e) {
+            if (myGen !== P.gen || $('#player').hidden) return;
+            P.sc(e.data);
+          },
+          onError: function (e) {
+            if (myGen !== P.gen || $('#player').hidden) return;
+            P.er(e.data);
+          }
         }
-      };
-      P.yt = new window.YT.Player('yt', playerOpts);
+      });
     } else if (P.ready) {
+      P.videoLoaded = false;
+      P.hasPlayed = false;
+      P.stallCount = 0;
+      P.lastTickTime = 0;
       var o = { videoId: v.id, startSeconds: st };
       if (S.quality !== 'auto') o.suggestedQuality = S.quality;
-      if (shouldAuto) P.yt.loadVideoById(o); else P.yt.cueVideoById(o);
+      try {
+        if (shouldAuto) P.yt.loadVideoById(o); else P.yt.cueVideoById(o);
+      } catch (e) {
+        P.destroyYT();
+        P.start(st, forceAutoplay, true);
+        return;
+      }
       if ((S.speed || 1) !== 1) { try { P.yt.setPlaybackRate(S.speed); } catch (e) {} }
     }
   },
@@ -1664,10 +1872,9 @@ var Player = {
     var P = this;
     P.cancelNext();
     P.cancelRetry();
+    P.hideErr();
     clearTimeout(P.skip);
-    P.retries = 0;
-    P.lastTime = 0;
-    P.lastRecoverAt = -1;
+    P.resetPlaybackState();
     P.useNoCookie = (S.playerEngine === 'nocookie');
     P.invActive = (S.playerEngine === 'invidious' && !!P.getInvHost());
     P.v = v;
@@ -1679,23 +1886,182 @@ var Player = {
     P.launch();
   },
 
+  recover: function (reason, curT, errCode) {
+    var P = this;
+    if (!P.v || $('#player').hidden) return;
+    curT = Math.max(0, Math.floor(curT || P.lastTime || 0));
+    if (curT > (P.lastTime || 0)) P.lastTime = curT;
+    var dur = Math.max(P.getLiveDuration(), P.v.dur || 0);
+    if (curT > 5) Hist.set(P.v.id, curT);
+
+    if (!S.autoRecover || P.retries >= P.maxRetries) {
+      P.showRecoveryPanel(reason, curT, errCode);
+      return;
+    }
+
+    var resumeT = curT;
+    if (P.lastRecoverAt >= 0 && Math.abs(resumeT - P.lastRecoverAt) <= 4) {
+      P.sameSpotFails++;
+    } else {
+      P.sameSpotFails = 1;
+    }
+    P.retries++;
+    P.lastRecoverAt = curT;
+
+    // Switch host on origin error 153 or alternating retries; nudge slightly past a stuck boundary on repeated same-spot failures.
+    var switchHost = (errCode === 153 || P.retries === 2 || P.retries === 4);
+    if (switchHost) P.useNoCookie = !P.useNoCookie;
+    var nudged = false;
+    if (P.sameSpotFails >= 3 && (dur <= 0 || resumeT + 5 < dur)) {
+      resumeT = resumeT + 2;
+      nudged = true;
+    }
+
+    var delays = [1000, 2000, 3200, 4500];
+    var waitMs = delays[Math.min(P.retries - 1, delays.length - 1)];
+    var label = (reason === 'ended') ? 'Stream ended early' : (reason === 'stall') ? 'Stream stalled' : ('Playback interrupted' + (errCode ? ' (error ' + errCode + ')' : ''));
+    var detail = ' (' + P.retries + '/' + P.maxRetries + (switchHost ? (P.useNoCookie ? ', No-Cookie' : ', YouTube') : '') + (nudged ? ', +2s' : '') + ')';
+
+    P.hideErr();
+    P.cancelRetry();
+    clearTimeout(P.skip);
+    P.msg(label + '. Resuming at ' + fmt(resumeT) + detail + '\u2026');
+
+    var myGen = P.gen;
+    P.retryTimer = setTimeout(function () {
+      P.retryTimer = null;
+      if (myGen !== P.gen || $('#player').hidden) return;
+      P.destroyYT();
+      var retryGen = P.gen;
+      P.ensure(function () {
+        if (retryGen !== P.gen || $('#player').hidden) return;
+        P.start(resumeT, true, true);
+      });
+    }, waitMs);
+  },
+
+  showRecoveryPanel: function (reason, curT, errCode) {
+    var P = this;
+    var ver = (/Chrom(?:e|ium)\/(\d+)/.exec(navigator.userAgent) || [])[1] || '?';
+    var at = Math.max(0, Math.floor(curT || P.lastTime || 0));
+    var title, msg;
+    if (reason === 'ended') {
+      title = 'Video stopped early at ' + fmt(at);
+      msg = 'YouTube ended the stream before the video finished (Chromium ' + ver + '). It will stay here instead of skipping.';
+    } else if (reason === 'stall') {
+      title = 'Video stalled at ' + fmt(at);
+      msg = 'Playback stopped advancing after automatic recovery attempts (Chromium ' + ver + ').';
+    } else {
+      var errMap = {
+        5: 'The HTML5 player hit a playback error.',
+        153: 'Playback was blocked by embedded player origin restrictions.'
+      };
+      title = at > 0 ? ('Playback paused at ' + fmt(at)) : 'Could not play video';
+      msg = (errMap[errCode] || 'YouTube interrupted this stream.') + ' (error ' + (errCode || '?') + ', Chromium ' + ver + ').';
+    }
+    if (P.isChromium79) {
+      msg += ' Older TV browsers (Chromium ' + ver + ') may need a manual Resume, host switch, or Open on YouTube.';
+    }
+
+    var buttons = [
+      {
+        label: at > 5 ? ('Resume at ' + fmt(at)) : 'Retry',
+        cls: 'primary',
+        icon: IC.play,
+        fn: function () {
+          P.hideErr();
+          P.retries = 0;
+          P.sameSpotFails = 0;
+          P.lastRecoverAt = -1;
+          P.stallCount = 0;
+          P.userPaused = false;
+          P.destroyYT();
+          P.launch(at, true, true);
+        }
+      },
+      {
+        label: P.useNoCookie ? 'Try YouTube Host' : 'Try No-Cookie Host',
+        fn: function () {
+          P.hideErr();
+          P.useNoCookie = !P.useNoCookie;
+          P.retries = 0;
+          P.sameSpotFails = 0;
+          P.lastRecoverAt = -1;
+          P.stallCount = 0;
+          P.userPaused = false;
+          P.destroyYT();
+          var myGen = P.gen;
+          P.ensure(function () {
+            if (myGen !== P.gen || $('#player').hidden) return;
+            P.start(at, true, true);
+          });
+        }
+      }
+    ];
+    if (P.getInvHost()) {
+      buttons.push({
+        label: 'Custom Server',
+        fn: function () {
+          P.hideErr();
+          P.invActive = true;
+          P.startInvidious(at, true);
+        }
+      });
+    }
+    buttons.push({ label: 'Open on YouTube', fn: function () { P.openExternal(); } });
+    var nx = P.peekNext(1);
+    if (nx) buttons.push({ label: 'Next Video', fn: function () { P.loadVideo(nx); } });
+    buttons.push({ label: 'Close', fn: function () { P.close(); } });
+
+    P.showErr({ title: title, msg: msg, buttons: buttons });
+  },
+
   sc: function (s) {
     var P = this, st = $('#pstate');
     if (s === 1) {
-      P.playing = true; P.cancelNext(); P.cancelRetry();
+      P.playing = true;
+      P.userPaused = false;
+      P.hasPlayed = true;
+      P.videoLoaded = true;
+      P.stallCount = 0;
+      P.cancelNext();
+      P.cancelRetry();
+      P.hideErr();
       clearTimeout(P.skip);
       if (st) st.textContent = '';
       if ($('#pmsg').textContent) $('#pmsg').textContent = '';
       if (S.quality !== 'auto') { try { P.yt.setPlaybackQuality(S.quality); } catch (e) {} }
       if ((S.speed || 1) !== 1) { try { P.yt.setPlaybackRate(S.speed); } catch (e) {} }
     } else if (s === 2) {
-      P.playing = false; if (st) st.textContent = 'Paused'; P.show();
+      if (!P.isSameVideo()) return;
+      P.playing = false;
+      P.stallCount = 0;
+      if (st) st.textContent = 'Paused';
+      P.show();
     } else if (s === 3) {
       if (st) st.textContent = 'Buffering\u2026';
     } else if (s === 5) {
-      P.playing = false; if (st) st.textContent = 'Ready'; P.show();
+      P.playing = false;
+      P.stallCount = 0;
+      if (st) st.textContent = 'Ready';
+      P.show();
     } else if (s === 0) {
-      P.playing = false; Hist.set(P.v.id, 0);
+      if (!P.isSameVideo()) return;
+      var curT = Math.max(P.getLiveTime(), P.lastTime || 0);
+      var dur = Math.max(P.getLiveDuration(), P.v && P.v.dur || 0);
+      var isPremature = !!(P.v && P.v.live) || (dur > 30 && curT < Math.min(dur - 15, dur * 0.94));
+      P.playing = false;
+      P.stallCount = 0;
+      if (isPremature) {
+        if (curT > 5 && P.v) Hist.set(P.v.id, curT);
+        P.recover('ended', curT, 0);
+        P.syncBtns();
+        return;
+      }
+      P.retries = 0;
+      P.sameSpotFails = 0;
+      P.lastRecoverAt = -1;
+      if (P.v) Hist.set(P.v.id, 0);
       var nx = P.peekNext(1);
       if (S.autoNext && nx) P.startNextCountdown(nx);
       else P.show();
@@ -1705,14 +2071,7 @@ var Player = {
 
   er: function (c) {
     var P = this;
-    var curT = P.lastTime || 0;
-    try {
-      if (P.ready && P.yt && P.yt.getCurrentTime) {
-        var liveT = P.yt.getCurrentTime();
-        if (liveT > curT) curT = liveT;
-      }
-    } catch (e) {}
-    curT = Math.floor(curT);
+    var curT = Math.floor(Math.max(P.lastTime || 0, P.getLiveTime()));
     if (curT > 5 && P.v) Hist.set(P.v.id, curT);
 
     var m = {
@@ -1725,65 +2084,64 @@ var Player = {
     };
     var ver = (/Chrom(?:e|ium)\/(\d+)/.exec(navigator.userAgent) || [])[1] || '?';
 
-    // Automatically recover from mid-playback drops or transient errors on older Chromium (e.g. webOS Chromium 79)
-    // and try youtube-nocookie.com as an alternate host.
+    // Never auto-skip on mid-playback drops or recoverable errors — recover in place instead.
     var nonRecoverable = (c === 2 || c === 100 || c === 101 || c === 150);
-    var canRetry = !nonRecoverable && P.retries < 2 && (c === 153 || curT > 0 || P.isChromium79 || c === 5);
-
-    if (canRetry) {
-      P.retries++;
-      P.lastRecoverAt = curT;
-      P.cancelRetry();
-      clearTimeout(P.skip);
-      var switchHost = (c === 153 || P.retries === 2);
-      if (switchHost) P.useNoCookie = !P.useNoCookie;
-      var resumeMsg = 'Playback interrupted (error ' + c + '). Resuming at ' + fmt(curT) +
-        ' (' + P.retries + '/2' + (switchHost ? ', No-Cookie host' : '') + ')\u2026';
-      P.msg(resumeMsg);
-      P.retryTimer = setTimeout(function () {
-        if ($('#player').hidden) return;
-        P.destroyYT();
-        P.ensure(function () { P.start(curT, true); });
-      }, 1200);
+    if (!nonRecoverable) {
+      P.recover('error', curT, c);
       return;
     }
 
-    // If a custom Invidious server URL is configured, fall back to it automatically.
-    if (!nonRecoverable && P.isChromium79 && P.getInvHost() && !P.invActive) {
-      P.msg('Switching to custom server at ' + fmt(curT) + '\u2026');
-      P.retryTimer = setTimeout(function () {
-        if ($('#player').hidden) return;
-        P.invActive = true;
-        P.startInvidious(curT, true);
-      }, 1000);
-      return;
-    }
-
-    var msgText = (m[c] || 'This video cannot be played.') + ' (error ' + c + ', Chromium ' + ver + ')';
-    if (P.isChromium79 && (c === 5 || c === 153 || !m[c])) {
-      msgText += ' \u2014 try Open YT or configure a Custom Invidious Server in Settings.';
-    }
-    P.msg(msgText);
     var nx = P.peekNext(1);
-    if (S.autoNext && nx) {
-      clearTimeout(P.skip);
-      P.skip = setTimeout(function () { if (!$('#player').hidden) P.loadVideo(nx); }, 4500);
-    }
+    var buttons = [{ label: 'Open on YouTube', cls: 'primary', fn: function () { P.openExternal(); } }];
+    if (nx) buttons.push({ label: 'Next Video', fn: function () { P.loadVideo(nx); } });
+    buttons.push({ label: 'Close', fn: function () { P.close(); } });
+    P.showErr({
+      title: 'Video unavailable',
+      msg: (m[c] || 'This video cannot be played.') + ' (error ' + c + ', Chromium ' + ver + ')',
+      buttons: buttons,
+      autoSkipNext: (S.autoNext && nx) ? nx : null,
+      autoSkipSec: 6
+    });
   },
 
   msg: function (t) { $('#pmsg').textContent = t; this.show(); },
 
   tick: function () {
     var P = this;
-    if (P.invActive || !P.ready || !P.yt || !P.yt.getCurrentTime) return;
-    var t = P.yt.getCurrentTime() || 0, d = P.yt.getDuration() || P.v.dur || 0;
+    if (P.invActive || !P.ready || !P.yt || !P.v) return;
+    if (!P.isSameVideo()) return;
+    var t = P.getLiveTime(), d = P.getLiveDuration() || P.v.dur || 0;
+    var liveState = -1;
+    try { if (P.yt.getPlayerState) liveState = P.yt.getPlayerState(); } catch (e) {}
     if (t > 0) P.lastTime = t;
-    // If playback progressed at least 15s past the last recovery point, reset retry budget
-    // so long videos can keep recovering smoothly if Chromium 79 drops again at ~60s intervals.
-    if (P.playing && P.retries > 0 && P.lastRecoverAt >= 0 && t - P.lastRecoverAt >= 15) {
+    // If playback progressed at least 10s past the last recovery point, reset retry counters
+    // so long videos can keep recovering cleanly across repeated session drops.
+    if (P.playing && P.retries > 0 && P.lastRecoverAt >= 0 && t - P.lastRecoverAt >= 10) {
       P.retries = 0;
+      P.sameSpotFails = 0;
       P.lastRecoverAt = -1;
     }
+    // Watchdog: recover if the player freezes or buffers endlessly mid-video without firing onError/ENDED.
+    if (P.hasPlayed && !P.userPaused && !P.retryTimer && !document.hidden &&
+        $('#perr').hidden && $('#upnext').hidden) {
+      var stuck = (liveState === 3) || (liveState === 1 && Math.abs(t - P.lastTickTime) < 0.25);
+      if (stuck) {
+        P.stallCount++;
+        if (P.stallCount === 8 && !$('#pmsg').textContent) {
+          P.msg('Buffering\u2026');
+        }
+        if (P.stallCount >= 18) {
+          P.stallCount = 0;
+          P.recover('stall', Math.max(t, P.lastTime || 0), 0);
+          return;
+        }
+      } else {
+        P.stallCount = 0;
+      }
+    } else {
+      P.stallCount = 0;
+    }
+    P.lastTickTime = t;
     var pct = d ? clamp(t / d * 100, 0, 100) : 0;
     var buf = 0;
     try { buf = clamp((P.yt.getVideoLoadedFraction() || 0) * 100, 0, 100); } catch (e) {}
@@ -1797,26 +2155,38 @@ var Player = {
   toggle: function () {
     var P = this;
     if (P.invActive) { P.osd('Use player controls inside frame'); P.show(); return; }
-    if (!P.ready) return;
-    var s = P.yt.getPlayerState();
-    if (s === 1) { P.yt.pauseVideo(); P.osd('Paused'); }
-    else { P.yt.playVideo(); P.osd('Playing'); }
+    if (!P.ready || !P.yt) return;
+    var s = -1;
+    try { s = P.yt.getPlayerState(); } catch (e) {}
+    if (s === 1) {
+      P.userPaused = true;
+      P.stallCount = 0;
+      try { P.yt.pauseVideo(); } catch (e) {}
+      P.osd('Paused');
+    } else {
+      P.userPaused = false;
+      P.stallCount = 0;
+      try { P.yt.playVideo(); } catch (e) {}
+      P.osd('Playing');
+    }
     P.show();
   },
 
   toggleMute: function () {
     var P = this;
     if (P.invActive) { P.osd('Use volume controls inside frame'); P.show(); return; }
-    if (!P.ready) return;
-    if (P.muted) { P.yt.unMute(); P.muted = false; P.osd('Unmuted'); }
-    else { P.yt.mute(); P.muted = true; P.osd('Muted'); }
+    if (!P.ready || !P.yt) return;
+    try {
+      if (P.muted) { P.yt.unMute(); P.muted = false; P.osd('Unmuted'); }
+      else { P.yt.mute(); P.muted = true; P.osd('Muted'); }
+    } catch (e) {}
     P.syncBtns();
   },
 
   toggleCC: function () {
     var P = this;
     if (P.invActive) { P.osd('Use captions inside frame'); P.show(); return; }
-    if (!P.ready) return;
+    if (!P.ready || !P.yt) return;
     P.ccOn = !P.ccOn;
     try {
       if (P.ccOn) P.yt.loadModule('captions');
@@ -1830,7 +2200,7 @@ var Player = {
     var P = this;
     S.speed = SPEEDS[(SPEEDS.indexOf(S.speed) + 1) % SPEEDS.length];
     save();
-    if (!P.invActive && P.ready) { try { P.yt.setPlaybackRate(S.speed); } catch (e) {} }
+    if (!P.invActive && P.ready && P.yt) { try { P.yt.setPlaybackRate(S.speed); } catch (e) {} }
     P.osd('Speed ' + S.speed + 'x');
     P.syncBtns();
   },
@@ -1838,9 +2208,11 @@ var Player = {
   seek: function (d) {
     var P = this;
     if (P.invActive) { P.osd('Use seek bar inside frame'); P.show(); return; }
-    if (!P.ready) return;
-    var t = Math.max(0, (P.yt.getCurrentTime() || 0) + d);
-    P.yt.seekTo(t, true);
+    if (!P.ready || !P.yt) return;
+    var t = Math.max(0, P.getLiveTime() + d);
+    try { P.yt.seekTo(t, true); } catch (e) {}
+    P.stallCount = 0;
+    P.lastTickTime = t;
     P.osd((d > 0 ? '+' : '') + d + 's');
     P.show(true);
     P.tick();
@@ -1894,12 +2266,12 @@ var Player = {
     c.classList.remove('off');
     clearTimeout(P.ht);
     P.ht = setTimeout(function () {
-      if (P.playing && !P.drawerOpen) {
+      if (P.playing && !P.drawerOpen && $('#perr').hidden) {
         c.classList.add('off');
         if (document.activeElement && c.contains(document.activeElement)) document.activeElement.blur();
       }
     }, 6000);
-    if (!keepFocus && !c.contains(document.activeElement) && $('#upnext').hidden) {
+    if (!keepFocus && !c.contains(document.activeElement) && $('#upnext').hidden && $('#perr').hidden) {
       var pp = $('#b-pp'); if (pp) pp.focus({ preventScroll: true });
     }
   },
@@ -1907,22 +2279,24 @@ var Player = {
   close: function () {
     var P = this;
     clearInterval(P.iv); clearTimeout(P.ht); clearTimeout(P.skip);
+    P.q = null;
     P.cancelNext();
     P.cancelRetry();
+    P.hideErr();
     P.toggleDrawer(false);
     if (P.invActive) {
       if (P.lastTime > 5 && P.v) Hist.set(P.v.id, P.lastTime);
-      P.destroyYT();
       P.invActive = false;
     } else if (P.ready && P.yt) {
       try {
-        var t = P.yt.getCurrentTime() || P.lastTime || 0;
-        if (t > 5 && P.playing) Hist.set(P.v.id, t);
+        var t = P.getLiveTime() || P.lastTime || 0;
+        if (t > 5 && P.playing && P.v) Hist.set(P.v.id, t);
         P.yt.stopVideo();
       } catch (e) {}
     } else if (P.lastTime > 5 && P.v) {
       Hist.set(P.v.id, P.lastTime);
     }
+    P.destroyYT();
     P.playing = false;
     $('#player').hidden = true;
     $('#ctl').classList.add('off');
@@ -1935,11 +2309,28 @@ var Player = {
     e.preventDefault();
     if (k === 461 || k === 27 || k === 8 || k === 413) {
       if (!$('#upnext').hidden) { P.cancelNext(); P.show(); return; }
+      if (!$('#perr').hidden && P.errSkipIv) {
+        P.cancelErrSkip();
+        var acts = $('#perr-acts');
+        if (acts) {
+          var bs = $all('.pbtn', acts);
+          if (bs.length && bs[bs.length - 1].textContent === 'Cancel Skip') bs[bs.length - 1].remove();
+          var f0 = $('.pbtn.f', acts);
+          if (f0) f0.focus({ preventScroll: true });
+        }
+        return;
+      }
       if (P.drawerOpen) { P.toggleDrawer(false); return; }
       P.close(); return;
     }
-    if (k === 415) { if (P.ready) { P.yt.playVideo(); P.osd('Playing'); } P.show(); return; }
-    if (k === 19) { if (P.ready) { P.yt.pauseVideo(); P.osd('Paused'); } P.show(); return; }
+    if (k === 415) {
+      if (!P.invActive && P.ready && P.yt) { P.userPaused = false; P.stallCount = 0; try { P.yt.playVideo(); } catch (err) {} P.osd('Playing'); }
+      P.show(); return;
+    }
+    if (k === 19) {
+      if (!P.invActive && P.ready && P.yt) { P.userPaused = true; P.stallCount = 0; try { P.yt.pauseVideo(); } catch (err) {} P.osd('Paused'); }
+      P.show(); return;
+    }
     if (k === 179 || k === 32) { P.toggle(); return; }
     if (k === 417) { P.seek(30); return; }
     if (k === 412) { P.seek(-30); return; }
@@ -1953,6 +2344,14 @@ var Player = {
     }
 
     var a = document.activeElement;
+    if (!$('#perr').hidden) {
+      if (k === 37 || k === 39 || k === 38 || k === 40) {
+        move(k === 37 ? 'left' : k === 39 ? 'right' : k === 38 ? 'up' : 'down');
+        return;
+      }
+      if (k === 13 && a && a.classList.contains('f') && $('#perr').contains(a)) { a.click(); return; }
+      return;
+    }
     if (!$('#upnext').hidden) {
       if (k === 37 || k === 39) { move(k === 37 ? 'left' : 'right'); return; }
       if (k === 13 && a && a.classList.contains('f')) { a.click(); return; }
