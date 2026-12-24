@@ -1,7 +1,7 @@
 (function () {
 'use strict';
 
-var VER = '2.2.0';
+var VER = '2.3.0';
 function $(s, r) { return (r || document).querySelector(s); }
 function $all(s, r) { return [].slice.call((r || document).querySelectorAll(s)); }
 function el(t, c, h) { var e = document.createElement(t); if (c) e.className = c; if (h != null) e.innerHTML = h; return e; }
@@ -1396,8 +1396,22 @@ var Player = {
     var live = Math.floor(P.getLiveTime());
     if (live > t) t = live;
     var url = 'https://www.youtube.com/watch?v=' + encodeURIComponent(P.v.id) + (t > 5 ? '&t=' + t + 's' : '');
-    window.open(url, '_blank', 'noopener');
-    P.osd('Opening on YouTube');
+    var openBrowser = function () {
+      window.open(url, '_blank', 'noopener');
+      P.osd('Opening on YouTube');
+    };
+    try {
+      if (window.webOS && window.webOS.service && window.webOS.service.request) {
+        P.osd('Opening in YouTube app');
+        window.webOS.service.request('luna://com.webos.applicationManager', {
+          method: 'launch',
+          parameters: { id: 'youtube.leanback.v4', params: { contentTarget: 'v=' + P.v.id } },
+          onFailure: openBrowser
+        });
+        return;
+      }
+    } catch (e) {}
+    openBrowser();
   },
 
   cycleEngine: function () {
@@ -1908,8 +1922,10 @@ var Player = {
     P.retries++;
     P.lastRecoverAt = curT;
 
-    // Switch host on origin error 153 or alternating retries; nudge slightly past a stuck boundary on repeated same-spot failures.
-    var switchHost = (errCode === 153 || P.retries === 2 || P.retries === 4);
+    // Retry 1 tries in-place loadVideoById (keeps iframe user activation and avoids black flash).
+    // Later retries destroy & recreate the iframe, alternating hosts, and nudging +2s if stuck.
+    var canInPlace = (errCode !== 153 && P.retries === 1 && P.ready && P.yt && P.yt.loadVideoById);
+    var switchHost = (errCode === 153 || P.retries === 3 || P.retries === 4);
     if (switchHost) P.useNoCookie = !P.useNoCookie;
     var nudged = false;
     if (P.sameSpotFails >= 3 && (dur <= 0 || resumeT + 5 < dur)) {
@@ -1917,10 +1933,10 @@ var Player = {
       nudged = true;
     }
 
-    var delays = [1000, 2000, 3200, 4500];
+    var delays = [500, 1200, 2400, 3800];
     var waitMs = delays[Math.min(P.retries - 1, delays.length - 1)];
     var label = (reason === 'ended') ? 'Stream ended early' : (reason === 'stall') ? 'Stream stalled' : ('Playback interrupted' + (errCode ? ' (error ' + errCode + ')' : ''));
-    var detail = ' (' + P.retries + '/' + P.maxRetries + (switchHost ? (P.useNoCookie ? ', No-Cookie' : ', YouTube') : '') + (nudged ? ', +2s' : '') + ')';
+    var detail = ' (' + P.retries + '/' + P.maxRetries + (canInPlace ? ', fast refresh' : '') + (switchHost ? (P.useNoCookie ? ', No-Cookie' : ', YouTube') : '') + (nudged ? ', +2s' : '') + ')';
 
     P.hideErr();
     P.cancelRetry();
@@ -1928,9 +1944,28 @@ var Player = {
     P.msg(label + '. Resuming at ' + fmt(resumeT) + detail + '\u2026');
 
     var myGen = P.gen;
+    var videoId = P.v.id;
     P.retryTimer = setTimeout(function () {
       P.retryTimer = null;
       if (myGen !== P.gen || $('#player').hidden) return;
+      if (canInPlace && P.ready && P.yt && P.yt.loadVideoById) {
+        try {
+          var o = { videoId: videoId, startSeconds: resumeT };
+          if (S.quality !== 'auto') o.suggestedQuality = S.quality;
+          P.playing = false;
+          P.stallCount = 0;
+          P.lastTickTime = resumeT;
+          P.yt.loadVideoById(o);
+          if ((S.speed || 1) !== 1) { try { P.yt.setPlaybackRate(S.speed); } catch (e2) {} }
+          // If in-place reload never starts playing within 8s, escalate to full iframe rebuild.
+          P.retryTimer = setTimeout(function () {
+            P.retryTimer = null;
+            if (myGen !== P.gen || $('#player').hidden || P.playing) return;
+            P.recover('stall', resumeT, errCode || 0);
+          }, 8000);
+          return;
+        } catch (e) {}
+      }
       P.destroyYT();
       var retryGen = P.gen;
       P.ensure(function () {
@@ -1951,16 +1986,18 @@ var Player = {
     } else if (reason === 'stall') {
       title = 'Video stalled at ' + fmt(at);
       msg = 'Playback stopped advancing after automatic recovery attempts (Chromium ' + ver + ').';
+    } else if (errCode === 5) {
+      title = at > 0 ? ('YouTube Error 5 at ' + fmt(at)) : 'YouTube Error 5';
+      msg = 'YouTube interrupted the embedded HTML5 player mid-playback (known YouTube server bug on WebViews and older TV browsers, error 5, Chromium ' + ver + ').';
     } else {
       var errMap = {
-        5: 'The HTML5 player hit a playback error.',
         153: 'Playback was blocked by embedded player origin restrictions.'
       };
       title = at > 0 ? ('Playback paused at ' + fmt(at)) : 'Could not play video';
       msg = (errMap[errCode] || 'YouTube interrupted this stream.') + ' (error ' + (errCode || '?') + ', Chromium ' + ver + ').';
     }
-    if (P.isChromium79) {
-      msg += ' Older TV browsers (Chromium ' + ver + ') may need a manual Resume, host switch, or Open on YouTube.';
+    if (P.isChromium79 || errCode === 5) {
+      msg += ' Tap Resume to continue here, or Open on YouTube for uninterrupted playback.';
     }
 
     var buttons = [
@@ -2114,9 +2151,9 @@ var Player = {
     var liveState = -1;
     try { if (P.yt.getPlayerState) liveState = P.yt.getPlayerState(); } catch (e) {}
     if (t > 0) P.lastTime = t;
-    // If playback progressed at least 10s past the last recovery point, reset retry counters
-    // so long videos can keep recovering cleanly across repeated session drops.
-    if (P.playing && P.retries > 0 && P.lastRecoverAt >= 0 && t - P.lastRecoverAt >= 10) {
+    // If playback progressed at least 6s past the last recovery point, reset retry counters
+    // so long videos can keep recovering cleanly across repeated ~50-60s Error 5 drops.
+    if (P.playing && P.retries > 0 && P.lastRecoverAt >= 0 && t - P.lastRecoverAt >= 6) {
       P.retries = 0;
       P.sameSpotFails = 0;
       P.lastRecoverAt = -1;
